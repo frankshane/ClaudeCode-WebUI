@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { create } from 'zustand';
 import type {
+  AgentTask,
   Attachment,
   Catalog,
   ContextUsage,
@@ -48,6 +49,11 @@ export interface View {
   liveId: string | null;
   /** Outstanding start/attach request; its snapshot is the only one accepted. */
   reqId: string | null;
+  /**
+   * Outstanding read of a saved session from disk (see showHistory). Until something needs Claude Code,
+   * such a session is shown without a process: liveId and reqId stay null.
+   */
+  historyReq?: string | null;
 }
 
 export interface Prefs {
@@ -69,6 +75,8 @@ interface AppState {
   catalog: Catalog | null;
   /** Context window usage of the chat pane's live session. */
   context: ContextUsage | null;
+  /** Subagents and background tasks of the chat pane's live session, live ones first. */
+  tasks: AgentTask[];
   prefs: Prefs;
   notice: string | null;
   meta: Meta | null;
@@ -87,6 +95,8 @@ interface AppState {
   sortBy: SortBy;
   sidebarOpen: boolean;
   searchOpen: boolean;
+  /** The Claude Code settings dialog (gateway and model env entries). */
+  settingsOpen: boolean;
   /** Text to drop into the composer (nonce makes repeated prefills distinct). */
   prefill: { text: string; nonce: number } | null;
   turn: TurnProgress;
@@ -136,6 +146,7 @@ export const useStore = create<AppState>(() => ({
   pending: [],
   catalog: null,
   context: null,
+  tasks: [],
   prefs: savedPrefs,
   notice: null,
   meta: null,
@@ -148,6 +159,7 @@ export const useStore = create<AppState>(() => ({
   sortBy: savedUi.sortBy,
   sidebarOpen: savedUi.sidebarOpen,
   searchOpen: false,
+  settingsOpen: false,
   prefill: null,
   turn: { chars: 0, thinkingSince: null, thought: null },
 }));
@@ -160,6 +172,11 @@ let conn: Connection | null = null;
 let pendingSend: { text: string; attachments: Attachment[] } | null = null;
 /** Whether the user sent anything to the current live process. */
 let usedLive = false;
+/**
+ * The latest command / model / skill catalog from any process. A session shown from disk has no process to
+ * ask, so its composer menus use this until its own process reports in.
+ */
+let lastCatalog: Catalog | null = null;
 
 // ---- connection ----
 
@@ -210,9 +227,60 @@ function resync(): void {
     const reqId = crypto.randomUUID();
     set({ view: { ...v, reqId } });
     send({ type: 'attach', reqId, liveId: v.liveId });
-  } else {
+  } else if (v.reqId || !v.sessionId) {
+    // A start that was in flight, or a blank chat (its composer wants the catalog right away).
     startLive(v.cwd, v.sessionId);
   }
+  // Otherwise it's a session shown from disk: its process starts on the first input (see warmUp).
+}
+
+/**
+ * Shows a saved session from disk without starting Claude Code for it, so browsing history costs no
+ * processes. The process starts once the user begins typing (warmUp) or sends (sendText).
+ */
+function showHistory(cwd: string, sessionId: string): void {
+  const historyReq = crypto.randomUUID();
+  set({ view: { cwd, sessionId, liveId: null, reqId: null, historyReq }, live: null });
+  const current = () => get().view?.historyReq === historyReq;
+  api<TranscriptEntry[]>(`/sessions/${sessionId}/transcript?dir=${encodeURIComponent(cwd)}`).then(
+    (entries) => {
+      if (!current()) return;
+      set({ view: { ...get().view!, historyReq: null }, entries });
+    },
+    () => {
+      // A server older than this page has no transcript route: load it the old way, by starting the process.
+      if (current()) startLive(cwd, sessionId);
+    },
+  );
+}
+
+/**
+ * Whether the chat pane's session has a transcript on disk to resume (a blank chat's id has none yet). The
+ * sessions list covers a session whose transcript isn't loaded, e.g. one being attached to.
+ */
+function hasSavedSession(): boolean {
+  const { view, entries, sessions } = get();
+  const id = view?.sessionId;
+  if (!id) return false;
+  return !!view.historyReq || entries.some((e) => e.type === 'user') || !!sessions?.some((s) => s.sessionId === id);
+}
+
+/** (Re)starts the chat pane's process, resuming its session when there's one on disk. */
+function restartLive(): void {
+  const view = get().view;
+  if (!view || view.reqId) return;
+  startLive(view.cwd, hasSavedSession() ? view.sessionId : null);
+}
+
+/**
+ * Starts Claude Code for a session shown from disk (or whose process ended) as soon as the user starts
+ * typing, so it's usually ready by the time they send.
+ */
+export function warmUp(): void {
+  const { view, live } = get();
+  if (!view || view.reqId) return;
+  if (view.liveId && live?.status !== 'closed') return;
+  restartLive();
 }
 
 function startLive(cwd: string, resume: string | null): void {
@@ -331,6 +399,28 @@ export function closeSearch(): void {
   set({ searchOpen: false });
 }
 
+export function openSettings(): void {
+  set({ settingsOpen: true, searchOpen: false });
+}
+
+export function closeSettings(): void {
+  set({ settingsOpen: false });
+}
+
+/**
+ * After Claude Code's settings were saved: the server closed idle processes (`closed`). The chat pane's one
+ * starts again right away, unless it's busy, so its model list shows the new names (a busy one restarts by
+ * itself once done; see SettingsSaveResult).
+ */
+export function afterSettingsSaved(closed: string[]): void {
+  const { view, live } = get();
+  if (!view || view.reqId) return;
+  const closedHere = !!view.liveId && closed.includes(view.liveId);
+  if (view.liveId && !closedHere && live?.status !== 'closed') return;
+  if (closedHere && live) set({ live: { ...live, status: 'closed' } });
+  restartLive();
+}
+
 export interface Folder {
   cwd: string;
   sessions: SDKSessionInfo[];
@@ -379,8 +469,9 @@ function buildFolders({ sessions, extra, openedAt, hidden, sortBy, viewCwd }: Fo
     const f = folder(p);
     f.lastActivity = Math.max(f.lastActivity, openedAt[folderKey(p)] ?? 0);
   }
-  // The folder you're working in always shows, even before its first session is saved.
-  if (viewCwd) folder(viewCwd).lastActivity = Math.max(folder(viewCwd).lastActivity, Date.now());
+  // The folder you're working in always shows, even before its first session is saved. Only a folder missing
+  // from the tree gets a place (the top); one already listed stays where it is, so viewing doesn't reorder.
+  if (viewCwd && !byKey.has(folderKey(viewCwd))) folder(viewCwd).lastActivity = Date.now();
   const hiddenKeys = new Set(hidden.map(folderKey));
   const list = [...byKey.values()].filter((f) => !hiddenKeys.has(folderKey(f.cwd)) || samePath(f.cwd, viewCwd));
   return list.sort((a, b) => (sortBy === 'name' ? a.cwd.localeCompare(b.cwd, 'zh-CN') : b.lastActivity - a.lastActivity));
@@ -417,8 +508,18 @@ export function useProjectOptions(): string[] {
 export function isBlankChat(s: AppState = get()): boolean {
   const v = s.view;
   if (!v) return true;
-  // reqId + sessionId = an existing session is still loading, not a blank one.
-  return s.entries.length === 0 && !s.draft && !(v.reqId && v.sessionId);
+  // A session id with a start or history read outstanding = an existing session still loading, not a blank one.
+  return s.entries.length === 0 && !s.draft && !(v.sessionId && (v.reqId || v.historyReq));
+}
+
+/**
+ * Which chat the composer's unsent text belongs to (see drafts.ts). Blank chats share one, so picking another
+ * folder on the start page keeps what's been typed.
+ */
+export function draftKeyOf(s: AppState = get()): string | null {
+  const v = s.view;
+  if (!v) return null;
+  return isBlankChat(s) ? 'new' : `session:${v.sessionId}`;
 }
 
 /** Hands the pending composer prefill to exactly one taker. */
@@ -441,7 +542,8 @@ function releaseView(): void {
   pendingSend = null;
   resetDraft();
   resetTurn();
-  set({ entries: [], pending: [], catalog: null, context: null, live: null, notice: null, searchOpen: false });
+  // The catalog stays: it's the best guess for the next chat's menus until its own process reports in.
+  set({ entries: [], pending: [], context: null, tasks: [], live: null, notice: null, searchOpen: false });
 }
 
 /** Opens a session in the chat pane (sessionId null = new chat). */
@@ -458,8 +560,10 @@ export function openSession(cwd: string, sessionId: string | null): void {
     const reqId = crypto.randomUUID();
     set({ view: { cwd, sessionId, liveId: existing.liveId, reqId } });
     send({ type: 'attach', reqId, liveId: existing.liveId });
+  } else if (sessionId) {
+    showHistory(cwd, sessionId);
   } else {
-    startLive(cwd, sessionId);
+    startLive(cwd, null);
   }
 }
 
@@ -501,16 +605,13 @@ function handleLocalCommand(text: string): boolean {
 }
 
 export function sendText(text: string, attachments: Attachment[] = []): void {
-  const { view, live, entries } = get();
+  const { view, live } = get();
   if (!view || (!text.trim() && !attachments.length)) return;
   if (!attachments.length && handleLocalCommand(text)) return;
   if (!live || live.status === 'closed' || !view.liveId) {
-    // Process gone (reaped/crashed) or still starting: (re)start, then send.
+    // No process yet (shown from disk), gone (reaped/crashed) or still starting: (re)start, then send.
     pendingSend = { text, attachments };
-    if (!view.reqId) {
-      const hasHistory = entries.some((e) => e.type === 'user');
-      startLive(view.cwd, hasHistory ? view.sessionId : null);
-    }
+    restartLive();
     return;
   }
   usedLive = true;
@@ -568,6 +669,12 @@ export function currentMode(s: AppState = get()): PermissionMode {
 export function refreshContext(): void {
   const live = activeLive();
   if (live) send({ type: 'refreshContext', liveId: live.liveId });
+}
+
+/** Stops one subagent / background task; it moves to "已停止" once the CLI confirms. */
+export function stopTask(taskId: string): void {
+  const live = activeLive();
+  if (live) send({ type: 'stopTask', liveId: live.liveId, taskId });
 }
 
 /** Applies plugin enable/disable changes to the chat pane's live session. */
@@ -632,6 +739,12 @@ export async function forkSession(sessionId: string, upToMessageId?: string): Pr
   }
 }
 
+/** Branches the open session into a new one holding everything up to and including `upToMessageId`. */
+export function forkAt(upToMessageId: string): Promise<string | null> {
+  const sessionId = get().view?.sessionId;
+  return sessionId ? forkSession(sessionId, upToMessageId) : Promise.resolve(null);
+}
+
 /**
  * "Edit" a past prompt: branch the conversation just before it and put the
  * old text back in the composer. The original session is left untouched.
@@ -672,13 +785,15 @@ function onMessage(msg: ServerMsg): void {
       const v = get().view;
       if (!v || msg.reqId !== v.reqId) return;
       resetDraft();
+      if (msg.catalog) lastCatalog = msg.catalog;
       set({
-        view: { ...v, liveId: msg.live.liveId, sessionId: msg.live.sessionId, reqId: null },
+        view: { ...v, liveId: msg.live.liveId, sessionId: msg.live.sessionId, reqId: null, historyReq: null },
         live: msg.live,
         entries: msg.entries,
-        catalog: msg.catalog,
+        catalog: msg.catalog ?? get().catalog,
         pending: msg.pending,
         context: msg.context,
+        tasks: msg.tasks,
       });
       localStorage.setItem(VIEW_KEY, JSON.stringify({ cwd: v.cwd, sessionId: msg.live.sessionId }));
       if (pendingSend) {
@@ -688,15 +803,21 @@ function onMessage(msg: ServerMsg): void {
       }
       return;
     }
-    case 'entry':
+    case 'entry': {
       if (!isCurrent(msg.liveId)) return;
-      set((s) => ({ entries: [...s.entries, msg.entry] }));
+      // Older CLIs leave assistant messages unstamped; the time they arrive is close enough for display.
+      const entry =
+        msg.entry.type === 'assistant' && typeof msg.entry.timestamp !== 'string'
+          ? { ...msg.entry, timestamp: new Date().toISOString() }
+          : msg.entry;
+      set((s) => ({ entries: [...s.entries, entry] }));
       onEntryForDraft(msg.entry);
       if (msg.entry.type === 'result') {
         resetTurn();
         sessionsChanged();
       }
       return;
+    }
     case 'stream':
       if (!isCurrent(msg.liveId) || msg.parentToolUseId) return;
       applyStreamEvent(msg.event);
@@ -708,10 +829,15 @@ function onMessage(msg: ServerMsg): void {
       scheduleFlush();
       return;
     case 'catalog':
-      if (isCurrent(msg.liveId)) set({ catalog: msg.catalog });
+      if (!isCurrent(msg.liveId)) return;
+      lastCatalog = msg.catalog;
+      set({ catalog: msg.catalog });
       return;
     case 'context':
       if (isCurrent(msg.liveId)) set({ context: msg.usage });
+      return;
+    case 'tasks':
+      if (isCurrent(msg.liveId)) set({ tasks: msg.tasks });
       return;
     case 'permission':
       if (isCurrent(msg.liveId)) set((s) => ({ pending: [...s.pending, msg.request] }));
@@ -722,8 +848,12 @@ function onMessage(msg: ServerMsg): void {
     case 'error': {
       const v = get().view;
       if (msg.code === 'live_not_found' && v && (msg.reqId === v.reqId || msg.liveId === v.liveId)) {
-        // Process ended while we weren't looking: resume it from disk.
-        startLive(v.cwd, v.sessionId);
+        // Process ended while we weren't looking (e.g. the server restarted). A saved session goes back to being
+        // shown from disk, unless a message is waiting to go out; a blank chat gets a fresh process.
+        const saved = hasSavedSession();
+        set({ view: { ...v, liveId: null, reqId: null }, live: null });
+        if (pendingSend || !saved) restartLive();
+        else showHistory(v.cwd, v.sessionId!);
         return;
       }
       set({ notice: msg.message });

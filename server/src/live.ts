@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 import {
   query,
   type CanUseTool,
@@ -10,6 +11,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { loadTranscript, savedCostTotal } from './history.ts';
 import { AsyncQueue } from './queue.ts';
+import { isLive, TaskTracker } from './tasks.ts';
 import type {
   Attachment,
   Catalog,
@@ -64,6 +66,7 @@ export class LiveSession {
   private catalog: Catalog | null = null;
   private context: ContextUsage | null = null;
   private contextInFlight = false;
+  private readonly tasks = new TaskTracker();
   /** The CLI's running total_cost_usd as of the last result (seeded from disk when resuming). */
   private costTotal = 0;
   private terminalCommands: string[] = [];
@@ -124,6 +127,12 @@ export class LiveSession {
         systemPrompt: { type: 'preset', preset: 'claude_code' },
         settingSources: ['user', 'project', 'local'],
         includePartialMessages: true,
+        // The task panel has a stop button per task, so the composer's interrupt can leave background
+        // agents running (without this the CLI kills them, since we'd otherwise have no way to stop one).
+        perTaskStopAffordance: true,
+        // A one-line "what it's doing now" for each running subagent in the task panel; the CLI forks the
+        // subagent every ~30s for it, reusing its prompt cache.
+        agentProgressSummaries: true,
         canUseTool: this.canUseTool,
         env: {
           ...process.env,
@@ -176,7 +185,14 @@ export class LiveSession {
       catalog: this.catalog,
       pending: [...this.pending.values()].map((p) => p.request),
       context: this.context,
+      tasks: this.tasks.list(),
     };
+  }
+
+  /** Stops one subagent / background task; the CLI confirms with a task_notification. */
+  async stopTask(taskId: string): Promise<void> {
+    if (!this.q || !this.tasks.has(taskId)) return;
+    await this.q.stopTask(taskId);
   }
 
   /** Re-reads context usage. 'summary' answers from local estimates (~40ms, no API calls). */
@@ -283,11 +299,30 @@ export class LiveSession {
   close(): void {
     if (this.info.status === 'closed') return;
     for (const p of [...this.pending.values()]) p.finish({ behavior: 'deny', message: 'Session closed.' });
+    if (this.tasks.endAll()) this.emitTasks();
     this.input.close();
     if (this.q) this.q.close();
     else this.markExited();
     this.info.status = 'closed';
     this.onStateChange(this);
+  }
+
+  /** Idle: no turn running, nothing waiting on the user, no subagent or background task still going. */
+  isQuiet(): boolean {
+    const status = this.info.status;
+    return (status === 'idle' || status === 'starting') && !this.tasks.list().some(isLive);
+  }
+
+  /** Set when the settings changed mid-turn: the process closes once it's quiet, so its next start reads them. */
+  private restartWhenQuiet = false;
+
+  closeWhenQuiet(): void {
+    this.restartWhenQuiet = true;
+    this.maybeRestart();
+  }
+
+  private maybeRestart(): void {
+    if (this.restartWhenQuiet && this.info.status !== 'closed' && this.isQuiet()) this.close();
   }
 
   /** True when nobody is watching and nothing is happening for a while. */
@@ -344,8 +379,16 @@ export class LiveSession {
     this.emit({ type: 'catalog', liveId: this.info.liveId, catalog: this.catalog });
   }
 
+  private emitTasks(): void {
+    this.emit({ type: 'tasks', liveId: this.info.liveId, tasks: this.tasks.list() });
+  }
+
   private handle(msg: SDKMessage): void {
     this.lastActive = Date.now();
+    if (this.tasks.apply(msg)) {
+      this.emitTasks();
+      this.maybeRestart();
+    }
     if (msg.type === 'stream_event') {
       this.emit({
         type: 'stream',
@@ -423,9 +466,11 @@ export class LiveSession {
     if (this.info.status === 'closed') return;
     const next = this.pending.size > 0 ? 'waiting' : this.turnRunning ? 'running' : this.q ? 'idle' : 'starting';
     this.trackTurnClock(next);
-    if (next === this.info.status && !force) return;
-    this.info.status = next;
-    this.onStateChange(this);
+    if (next !== this.info.status || force) {
+      this.info.status = next;
+      this.onStateChange(this);
+    }
+    this.maybeRestart();
   }
 
   /** Starts the turn clock with the turn and banks permission waits into `turnPausedMs`. */
@@ -468,6 +513,10 @@ export class LiveManager {
 
   /** Starts a session, or returns the live one already driving `opts.resume`. */
   async start(opts: StartOptions): Promise<LiveSession> {
+    // Spawning in a missing folder fails with ENOENT, which the SDK reports as a mismatched binary.
+    if (!(await stat(opts.cwd).then((s) => s.isDirectory(), () => false))) {
+      throw new Error(`项目文件夹不存在：${opts.cwd}（可能已被移动或删除）`);
+    }
     if (opts.resume) {
       for (const s of this.sessions.values()) {
         if (s.info.sessionId === opts.resume && s.info.status !== 'closed') return s;
@@ -487,6 +536,26 @@ export class LiveManager {
 
   get(liveId: string): LiveSession | undefined {
     return this.sessions.get(liveId);
+  }
+
+  /**
+   * After the settings changed: closes every quiet process (see isQuiet) so the next message starts a fresh one
+   * that reads them, and has each busy one close as soon as its work is done. Nothing running is interrupted.
+   */
+  restartAll(): { closed: string[]; busy: number } {
+    const closed: string[] = [];
+    let busy = 0;
+    for (const s of [...this.sessions.values()]) {
+      if (s.info.status === 'closed') continue;
+      if (s.isQuiet()) {
+        closed.push(s.info.liveId);
+        s.close();
+      } else {
+        busy++;
+        s.closeWhenQuiet();
+      }
+    }
+    return { closed, busy };
   }
 
   /** Stops the process driving `sessionId`, if any, and waits for it to exit. */

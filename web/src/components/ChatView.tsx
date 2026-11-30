@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } fro
 import { Check, ChevronDown, FolderOpen, FolderPlus, LoaderCircle, PanelLeftOpen, SquarePen, WifiOff, X } from 'lucide-react';
 import type { LiveInfo } from '../../../shared/protocol.ts';
 import { buildItems, type Item } from '../lib/transcript.ts';
-import { baseName, cliDuration, cliTokens, SPINNER_VERBS, STATUS_LABELS, thinkingPhrase } from '../lib/format.ts';
+import { baseName, cliDuration, cliTokens, sessionTitle, SPINNER_VERBS, STATUS_LABELS, thinkingPhrase } from '../lib/format.ts';
 import {
   addProject,
   currentMode,
@@ -20,8 +20,9 @@ import { Dropdown } from './Dropdown.tsx';
 import { ClaudeMark, Wordmark } from './Logo.tsx';
 import { OpenFolder } from './OpenFolder.tsx';
 import { PermissionPanel } from './PermissionPanel.tsx';
-import { sessionTitle } from './Sidebar.tsx';
-import { DraftView, ItemList } from './Transcript.tsx';
+import { CLEAR_OF_NAV, ScrollNav } from './ScrollNav.tsx';
+import { TaskPanel } from './TaskPanel.tsx';
+import { DraftView, draftStartsRecord, ItemList } from './Transcript.tsx';
 
 export function ChatView() {
   const blank = useStore((s) => isBlankChat(s));
@@ -56,7 +57,6 @@ function SidebarReopen() {
 function StartPage() {
   const conn = useStore((s) => s.conn);
   const notice = useStore((s) => s.notice);
-  const version = useStore((s) => s.meta?.claudeCodeVersion);
   return (
     <main className="relative flex min-w-0 flex-1 flex-col overflow-y-auto">
       <div className="absolute top-3 left-3">
@@ -70,11 +70,9 @@ function StartPage() {
             {/* The version hangs off the wordmark's top-right so the logo itself stays centered. */}
             <span className="relative">
               <Wordmark height={56} caret className="h-[min(56px,7.6cqw)] w-auto" />
-              {version && (
-                <span className="absolute top-0 left-full ml-2 rounded-full border border-accent/25 bg-accent/10 px-2 py-0.5 font-mono text-[0.6875rem] font-medium whitespace-nowrap text-accent-strong @max-[38rem]:hidden">
-                  v{version}
-                </span>
-              )}
+              <span className="absolute top-0 left-full ml-2 rounded-full border border-accent/25 bg-accent/10 px-2 py-0.5 font-mono text-[0.6875rem] font-medium whitespace-nowrap text-black dark:text-fg @max-[38rem]:hidden">
+                v1.2
+              </span>
             </span>
           </div>
 
@@ -174,7 +172,7 @@ function Conversation() {
   const items = useMemo(() => buildItems(entries), [entries]);
   const todo = useMemo(() => activeTodo(items), [items]);
   const running = live?.status === 'running' || live?.status === 'waiting';
-  const loading = !view.liveId || !!view.reqId;
+  const loading = !!view.reqId || !!view.historyReq;
 
   // Stick to the bottom while the user hasn't scrolled up.
   const scroller = useRef<HTMLDivElement>(null);
@@ -187,7 +185,8 @@ function Conversation() {
     stick.current = true;
   }, [view.sessionId]);
 
-  const status = live?.status ?? 'starting';
+  // No process: a session shown from disk (no badge), or one being started for it.
+  const status = live?.status ?? (view.reqId ? 'starting' : 'idle');
   return (
     <main className="flex min-w-0 flex-1 flex-col">
       <header className="flex h-14 shrink-0 items-center gap-3 px-4">
@@ -220,25 +219,29 @@ function Conversation() {
         )}
       </header>
 
-      <div
-        ref={scroller}
-        className="scroll-thin flex-1 overflow-y-auto"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        }}
-      >
-        <div className="mx-auto max-w-[46rem] space-y-3 px-5 pt-2 pb-6">
-          {loading && entries.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted">
-              <LoaderCircle size={16} className="animate-spin" /> 正在加载会话…
-            </div>
-          ) : (
-            <ItemList items={items} running={running} editable={!!view.sessionId} />
-          )}
-          {draft && <DraftView draft={draft} />}
-          {live && running && pending.length === 0 && <StatusLine live={live} todo={todo} />}
+      <div className="@container relative flex min-h-0 flex-1 flex-col">
+        <div
+          ref={scroller}
+          className="scroll-thin flex-1 overflow-y-auto"
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          }}
+        >
+          {/* In narrow windows the jump buttons don't fit beside the column, so it makes room on its right. */}
+          <div className="mx-auto max-w-[46rem] space-y-3 px-5 pt-2 pb-6" style={{ paddingRight: CLEAR_OF_NAV }}>
+            {loading && entries.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted">
+                <LoaderCircle size={16} className="animate-spin" /> 正在加载会话…
+              </div>
+            ) : (
+              <ItemList items={items} running={running} editable={!!view.sessionId} records />
+            )}
+            {draft && <DraftView draft={draft} record={draftStartsRecord(items, running)} />}
+            {live && running && pending.length === 0 && <StatusLine live={live} todo={todo} />}
+          </div>
         </div>
+        <ScrollNav scroller={scroller} stick={stick} />
       </div>
 
       <div className="relative mx-auto w-full max-w-[46rem] space-y-2 px-5 pb-5">
@@ -248,6 +251,7 @@ function Conversation() {
           <div className="text-center text-xs text-muted">Claude Code 进程已结束，发送消息会自动恢复这个会话。</div>
         )}
         <BypassBanner />
+        <TaskPanel />
         {pending.length > 0 && <PermissionPanel key={pending[0].requestId} request={pending[0]} queued={pending.length - 1} />}
         <Composer />
       </div>

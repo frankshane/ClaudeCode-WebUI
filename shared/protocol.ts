@@ -178,7 +178,9 @@ export type ClientMsg =
   | { type: 'setPermissionMode'; liveId: string; mode: PermissionMode }
   | { type: 'close'; liveId: string }
   /** Recompute context usage now (e.g. when the usage popover opens). */
-  | { type: 'refreshContext'; liveId: string };
+  | { type: 'refreshContext'; liveId: string }
+  /** Stop one subagent / background task. */
+  | { type: 'stopTask'; liveId: string; taskId: string };
 
 export type ServerMsg =
   /** Full state of a live session, sent on start/attach. */
@@ -190,12 +192,15 @@ export type ServerMsg =
       catalog: Catalog | null;
       pending: PermissionRequest[];
       context: ContextUsage | null;
+      tasks: AgentTask[];
     }
   /** Broadcast to every client whenever any live session changes. */
   | { type: 'lives'; lives: LiveInfo[] }
   | { type: 'state'; live: LiveInfo }
   | { type: 'catalog'; liveId: string; catalog: Catalog }
   | { type: 'context'; liveId: string; usage: ContextUsage }
+  /** The session's subagents and background tasks, newest first; sent whole on every change. */
+  | { type: 'tasks'; liveId: string; tasks: AgentTask[] }
   | { type: 'entry'; liveId: string; entry: TranscriptEntry }
   /** Partial streaming event (SDKPartialAssistantMessage); not persisted. */
   | { type: 'stream'; liveId: string; event: any; parentToolUseId: string | null }
@@ -223,8 +228,84 @@ export interface FileMatch {
   isDir: boolean;
 }
 
+export type AgentTaskStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'stopped';
+
+/**
+ * A task the CLI runs alongside the conversation: a subagent, a backgrounded shell command, a workflow…
+ * Built from the SDK's task_started / task_progress / task_updated / task_notification messages.
+ */
+export interface AgentTask {
+  taskId: string;
+  /** The Agent/Bash tool call that started it, when there is one. */
+  toolUseId: string | null;
+  /** CLI task type: local_agent, local_bash, local_workflow, mcp_task… */
+  taskType: string;
+  /** Subagent type for subagents (general-purpose, Explore…). */
+  agentType: string | null;
+  description: string;
+  /** The subagent's original prompt, kept so the task can be handed out again. */
+  prompt: string | null;
+  status: AgentTaskStatus;
+  /** Ran in the background rather than blocking the tool call that started it. */
+  background: boolean;
+  /** 1 = spawned by the main conversation, N+1 = spawned inside a depth-N agent. */
+  depth: number;
+  startedAt: number;
+  endedAt: number | null;
+  tokens: number;
+  toolUses: number;
+  lastTool: string | null;
+  /** One-line progress note from the CLI, or the final summary once the task ends. */
+  summary: string | null;
+  error: string | null;
+}
+
 /** Outcome of the OS folder dialog; `unavailable` means the UI should fall back to typing a path. */
 export type PickFolderResult =
   | { status: 'picked'; path: string }
   | { status: 'cancelled' }
   | { status: 'unavailable'; reason: string };
+
+/**
+ * The `env` entries of Claude Code's user settings (~/.claude/settings.json) that the settings dialog edits.
+ * Each *_MODEL_NAME is the display name of the model id before it.
+ */
+export const SETTINGS_ENV_KEYS = [
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL_NAME',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL_NAME',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL_NAME',
+] as const;
+
+export type SettingsEnvKey = (typeof SETTINGS_ENV_KEYS)[number];
+/** Values of SETTINGS_ENV_KEYS; '' = not set (saving '' removes the entry). */
+export type SettingsEnv = Record<SettingsEnvKey, string>;
+
+export interface SettingsEnvState {
+  /** Absolute path of the settings file being edited (the remembered choice, else the default). */
+  path: string;
+  /** Claude Code's user settings file on this machine, the one the sessions read. */
+  defaultPath: string;
+  /** A location the user chose is in effect (rather than the default). */
+  custom: boolean;
+  /** `path` is the file the sessions read, so saving it restarts their processes. */
+  applies: boolean;
+  values: SettingsEnv;
+  /** Why the file couldn't be read (e.g. invalid JSON); values are then empty and saving is off. */
+  error?: string;
+}
+
+export interface SettingsSaveResult {
+  /** Whether the saved file is the one the sessions read; when not, no process was restarted. */
+  applies: boolean;
+  /** Live sessions whose idle Claude Code process was closed so its next start reads the new settings. */
+  closed: string[];
+  /** Live sessions busy right now; each restarts once its current work is done. */
+  busy: number;
+}

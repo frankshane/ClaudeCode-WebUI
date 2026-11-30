@@ -1,34 +1,76 @@
 import { useState, type ReactNode } from 'react';
 import {
   Brain,
+  Check,
   ChevronDown,
   ChevronRight,
   CircleCheck,
   CircleX,
   Circle,
   CircleDot,
+  Copy,
   FileText,
+  GitBranch,
   LoaderCircle,
   Pencil,
   Terminal,
   TriangleAlert,
 } from 'lucide-react';
 import type { ResultCost, TranscriptEntry } from '../../../shared/protocol.ts';
-import { editFromMessage, type Draft } from '../lib/store.ts';
+import { editFromMessage, forkAt, showNotice, type Draft } from '../lib/store.ts';
 import { AGENT_TOOLS, describeTool } from '../lib/tools.ts';
-import type { Item, ToolItem } from '../lib/transcript.ts';
-import { duration, shortTokens } from '../lib/format.ts';
+import type { Item, ToolItem, TurnInfo } from '../lib/transcript.ts';
+import { duration, fullTime, replyTime, shortTokens } from '../lib/format.ts';
 import { DiffView } from './DiffView.tsx';
 import { Markdown } from './Markdown.tsx';
 
-export function ItemList({ items, running, editable = false }: { items: Item[]; running: boolean; editable?: boolean }) {
+/**
+ * `records`: wrap the first item of each message (a prompt, or the reply that follows it) in a
+ * `data-chat-record` element for the chat's jump buttons. Only the main thread does, not a subagent's.
+ */
+export function ItemList(props: { items: Item[]; running: boolean; editable?: boolean; records?: boolean }) {
+  const { items, running, editable = false, records = false } = props;
+  const shown = items.filter((item) => !isHidden(item, running));
   return (
     <div className="space-y-3">
-      {items.map((item) => (
-        <ItemView key={item.key} item={item} running={running} editable={editable} />
-      ))}
+      {shown.map((item, n) => {
+        const role = records ? recordStart(shown, n) : null;
+        return role ? (
+          <div key={item.key} data-chat-record={role}>
+            <ItemView item={item} running={running} editable={editable} />
+          </div>
+        ) : (
+          <ItemView key={item.key} item={item} running={running} editable={editable} />
+        );
+      })}
     </div>
   );
+}
+
+const isPrompt = (item: Item) => item.kind === 'user' || item.kind === 'command';
+
+/** 'user' at a prompt, 'claude' at the first item after one (or at the very top), null inside a message. */
+function recordStart(items: Item[], n: number): 'user' | 'claude' | null {
+  if (isPrompt(items[n])) return 'user';
+  return n === 0 || isPrompt(items[n - 1]) ? 'claude' : null;
+}
+
+/** Whether a streaming draft below `items` begins a new reply, rather than continuing the last one. */
+export function draftStartsRecord(items: Item[], running: boolean): boolean {
+  const last = items.findLast((item) => !isHidden(item, running));
+  return !last || isPrompt(last);
+}
+
+/** Items that draw nothing right now; left out so they neither add a gap nor start a message. */
+function isHidden(item: Item, running: boolean): boolean {
+  // The last turn may still be streaming; its footer waits until it's done.
+  if (item.kind === 'turn-end') return item.open && running;
+  // Local slash commands (/context, /usage…) answer instantly; a footer is just noise.
+  if (item.kind === 'result') {
+    const e = item.entry as any;
+    return e.subtype === 'success' && !e.is_error && !!e.local_command;
+  }
+  return false;
 }
 
 function ItemView({ item, running, editable }: { item: Item; running: boolean; editable: boolean }) {
@@ -71,6 +113,9 @@ function ItemView({ item, running, editable }: { item: Item; running: boolean; e
                 {item.text}
               </div>
             )}
+            <div className="-mt-0.5 flex items-center">
+              <CopyButton text={promptMarkdown(item)} title="复制这条消息（Markdown）" />
+            </div>
           </div>
         </div>
       );
@@ -92,7 +137,13 @@ function ItemView({ item, running, editable }: { item: Item; running: boolean; e
       if (item.tool.name === 'TodoWrite') return <TodoList todos={item.tool.input?.todos ?? []} />;
       return <ToolCard tool={item.tool} running={running} />;
     case 'result':
-      return <ResultLine entry={item.entry} />;
+      return <ResultLine entry={item.entry} turn={item.turn} running={running} canFork={editable} />;
+    case 'turn-end':
+      return (
+        <div className="flex items-center text-xs text-faint">
+          <TurnActions turn={item.turn} running={running} canFork={editable} />
+        </div>
+      );
     case 'notice':
       return (
         <div
@@ -126,11 +177,10 @@ function Thinking({ text, live = false }: { text: string; live?: boolean }) {
   );
 }
 
-function ResultLine({ entry }: { entry: TranscriptEntry }) {
+function ResultLine(props: { entry: TranscriptEntry; turn?: TurnInfo; running: boolean; canFork: boolean }) {
+  const { entry, turn, running, canFork } = props;
   const e = entry as any;
   const ok = e.subtype === 'success' && !e.is_error;
-  // Local slash commands (/context, /usage…) answer instantly; a footer is just noise.
-  if (ok && e.local_command) return null;
   const tokens = turnTokens(e.usage);
   const parts: string[] = [];
   if (!ok) parts.push(errorLabel(e.subtype));
@@ -148,8 +198,78 @@ function ResultLine({ entry }: { entry: TranscriptEntry }) {
     >
       {ok ? <CircleCheck size={13} /> : <TriangleAlert size={13} />}
       {parts.join(' · ')}
+      {turn && <TurnActions turn={turn} running={running} canFork={canFork} afterStats />}
       {!ok && Array.isArray(e.errors) && e.errors.length > 0 && <span className="truncate">— {e.errors.join('; ')}</span>}
     </div>
+  );
+}
+
+const actionBtn =
+  'flex h-6 w-6 items-center justify-center rounded-md text-faint transition-colors hover:bg-sunken hover:text-fg disabled:pointer-events-none';
+
+/** Copies `text` to the clipboard; the icon turns into an orange check for 1.5s, a failure shows a notice. */
+function CopyButton({ text, title }: { text: string; title: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch (err) {
+      showNotice(`复制失败：${err instanceof Error ? err.message : err}`);
+    }
+  };
+  return (
+    <button className={actionBtn} title={copied ? '已复制' : title} onClick={() => void copy()}>
+      {copied ? <Check size={13} className="text-accent" /> : <Copy size={13} />}
+    </button>
+  );
+}
+
+/**
+ * A prompt as Markdown: its text as typed, after a line of placeholders for what it carried (in the order the
+ * bubble shows them). Images have no sensible Markdown form, and a file's content isn't kept, only its name.
+ */
+function promptMarkdown(item: Extract<Item, { kind: 'user' }>): string {
+  const carried = [...item.images.map(() => '[图片]'), ...item.files.map((f) => `[附件：${f.name}]`)];
+  return [carried.join(' '), item.text].filter(Boolean).join('\n\n');
+}
+
+/**
+ * When the turn's output finished, then: copy this turn's reply; fork the conversation up to the end of
+ * this turn into a new session. `afterStats` = it follows the result line's figures, so needs a separator.
+ */
+function TurnActions(props: { turn: TurnInfo; running: boolean; canFork: boolean; afterStats?: boolean }) {
+  const { turn, running, canFork, afterStats = false } = props;
+  const [forking, setForking] = useState(false);
+
+  const fork = async () => {
+    if (!turn.forkPoint) return;
+    setForking(true);
+    // On success this component unmounts as the forked session opens.
+    if (!(await forkAt(turn.forkPoint))) setForking(false);
+  };
+
+  return (
+    <span className="ml-0.5 flex items-center" title="">
+      {turn.time && (
+        <time className="mr-1 tabular-nums" dateTime={turn.time} title={`本轮输出完成于 ${fullTime(turn.time)}`}>
+          {afterStats ? '· ' : ''}
+          {replyTime(turn.time)}
+        </time>
+      )}
+      {turn.text && <CopyButton text={turn.text} title="复制本轮回复（Markdown）" />}
+      {canFork && turn.forkPoint && !running && (
+        <button
+          className={actionBtn}
+          title="分叉为新会话：复制到这一轮为止的全部对话，在新会话里继续，原会话保留"
+          disabled={forking}
+          onClick={() => void fork()}
+        >
+          {forking ? <LoaderCircle size={13} className="animate-spin" /> : <GitBranch size={13} />}
+        </button>
+      )}
+    </span>
   );
 }
 
@@ -395,11 +515,12 @@ function TodoList({ todos }: { todos: Array<{ content: string; status: string; a
 
 // ---- streaming ----
 
-export function DraftView({ draft }: { draft: Draft }) {
+/** `record`: the draft begins a new reply, so it marks a message start (see ItemList). */
+export function DraftView({ draft, record = false }: { draft: Draft; record?: boolean }) {
   const blocks = draft.blocks.slice(draft.consumed).filter(Boolean);
   if (blocks.length === 0) return null;
   return (
-    <div className="space-y-3">
+    <div className="space-y-3" data-chat-record={record ? 'claude' : undefined}>
       {blocks.map((b, n) =>
         b.type === 'text' ? (
           <Markdown key={n} text={b.text} />

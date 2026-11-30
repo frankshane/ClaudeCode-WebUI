@@ -4,11 +4,13 @@ import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { deleteSession, forkSession, listSessions, renameSession, tagSession } from '@anthropic-ai/claude-agent-sdk';
 import { matchFiles } from './files.ts';
+import { loadTranscript } from './history.ts';
 import type { LiveManager } from './live.ts';
-import { cancelPick, pickFolder } from './picker.ts';
+import { cancelPick, pickFolder, type PickPurpose } from './picker.ts';
 import { claudeCodeVersion, installPlugin, pluginCatalog, setPluginEnabled, uninstallPlugin, updateMarketplaces } from './plugins.ts';
 import { searchSessions } from './search.ts';
-import type { Meta, PluginActionResult } from '../../shared/protocol.ts';
+import { chooseSettingsPath, readEnvSettings, writeEnvSettings } from './settings.ts';
+import { SETTINGS_ENV_KEYS, type Meta, type PluginActionResult, type SettingsEnv, type SettingsSaveResult } from '../../shared/protocol.ts';
 
 export function createApi(manager: LiveManager, version: string): Hono {
   const api = new Hono();
@@ -25,6 +27,14 @@ export function createApi(manager: LiveManager, version: string): Hono {
     const offset = Number(c.req.query('offset') ?? 0);
     const sessions = await listSessions({ dir, limit, offset, includeProgrammatic: true });
     return c.json(sessions.filter((s) => s.cwd));
+  });
+
+  /**
+   * A saved session's transcript, in the shape a live session's snapshot carries. Lets the UI show a session
+   * without starting Claude Code for it; the process only starts once there's something to send.
+   */
+  api.get('/sessions/:id/transcript', async (c) => {
+    return c.json(await loadTranscript(c.req.param('id'), c.req.query('dir') ?? ''));
   });
 
   api.post('/sessions/:id/rename', async (c) => {
@@ -52,6 +62,36 @@ export function createApi(manager: LiveManager, version: string): Hono {
     await manager.stopSession(id);
     await deleteSession(id, { dir: c.req.query('dir') });
     return c.json({ ok: true });
+  });
+
+  /** The gateway / model entries of Claude Code's user settings (settings.json → env). */
+  api.get('/settings/env', async (c) => c.json(await readEnvSettings()));
+
+  /** Changes which settings file is edited (remembered until changed again); null = the default. */
+  api.post('/settings/path', async (c) => {
+    const { path } = await c.req.json<{ path: string | null }>();
+    try {
+      await chooseSettingsPath(path);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+    return c.json(await readEnvSettings());
+  });
+
+  /**
+   * Saves them, then restarts Claude Code processes so they pick the change up (a process only reads the file
+   * at startup): idle ones close now and start again with the next message, busy ones once their work is done.
+   */
+  api.post('/settings/env', async (c) => {
+    const { values } = await c.req.json<{ values: Partial<SettingsEnv> }>();
+    const clean: Partial<SettingsEnv> = {};
+    for (const key of SETTINGS_ENV_KEYS) {
+      const v = values?.[key];
+      if (typeof v === 'string') clean[key] = v;
+    }
+    // Only the file the sessions read is worth restarting them for.
+    const applies = await writeEnvSettings(clean);
+    return c.json<SettingsSaveResult>(applies ? { applies, ...manager.restartAll() } : { applies, closed: [], busy: 0 });
   });
 
   /** Full-text search; across every project when `dir` is omitted. */
@@ -112,8 +152,8 @@ export function createApi(manager: LiveManager, version: string): Hono {
 
   /** Shows the OS folder dialog; the request stays open until the user picks, cancels, or DELETE closes it. */
   api.post('/fs/pick', async (c) => {
-    const { id, near } = await c.req.json<{ id: string; near?: string }>();
-    return c.json(await pickFolder(id, near || undefined));
+    const { id, near, purpose } = await c.req.json<{ id: string; near?: string; purpose?: PickPurpose }>();
+    return c.json(await pickFolder(id, near || undefined, purpose === 'settings' ? 'settings' : 'project'));
   });
 
   api.delete('/fs/pick/:id', (c) => {

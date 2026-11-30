@@ -1,4 +1,8 @@
-import type { EffortLevel, LiveStatus, PermissionMode } from '../../../shared/protocol.ts';
+import type { EffortLevel, LiveStatus, PermissionMode, SDKSessionInfo } from '../../../shared/protocol.ts';
+
+export function sessionTitle(s: SDKSessionInfo): string {
+  return s.customTitle || s.summary || s.firstPrompt || '（无标题）';
+}
 
 export function relativeTime(ms: number): string {
   const diff = Date.now() - ms;
@@ -11,6 +15,26 @@ export function relativeTime(ms: number): string {
   if (days < 7) return `${days} 天前`;
   const d = new Date(ms);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** When a reply was written, as a clock time: 14:32 today, 昨天 14:32, 9月29日 14:32, 2025年9月29日 14:32. */
+export function replyTime(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  const clock = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const dayStart = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const days = Math.round((dayStart(now) - dayStart(d)) / 86_400_000);
+  if (days === 0) return clock;
+  if (days === 1) return `昨天 ${clock}`;
+  const date = `${d.getMonth() + 1}月${d.getDate()}日`;
+  return d.getFullYear() === now.getFullYear() ? `${date} ${clock}` : `${d.getFullYear()}年${date} ${clock}`;
+}
+
+/** The full time for a tooltip: 2026年9月29日 21:55:21. */
+export function fullTime(iso: string): string {
+  const d = new Date(iso);
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 /** Compact age for dense lists: 刚刚 / 5m / 3h / 2d / 2w / 3mo / 1y. */

@@ -31,6 +31,10 @@ export async function api<T>(path: string, init?: { method: 'POST' | 'DELETE'; b
     body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
   if (res.status === 401) throw new UnauthorizedError('令牌无效');
+  // A server older than this page answers routes it doesn't know with the app's HTML (or, newer, a 404).
+  if (!(res.headers.get('content-type') ?? '').includes('application/json')) {
+    throw new Error(`服务端没有 /api${path.split('?')[0]} 这个接口，可能还在运行旧版本的 CC WebUI，重启服务后再试`);
+  }
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error ?? `HTTP ${res.status}`);

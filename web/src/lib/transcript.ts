@@ -20,8 +20,18 @@ export interface UserFile {
   chars: number;
 }
 
+/** What a finished turn's footer offers: its reply to copy and where to fork. */
+export interface TurnInfo {
+  /** The assistant's text in this turn, blocks joined by blank lines ('' when it only ran tools). */
+  text: string;
+  /** uuid of the turn's last message; a fork keeps everything up to and including it. */
+  forkPoint: string | null;
+  /** ISO time of the turn's last assistant message, i.e. when its output finished; null if unknown. */
+  time: string | null;
+}
+
 export type Item =
-  /** forkPoint: uuid of the last message before this prompt (null = it's the first). */
+  /** forkPoint (user / command): uuid of the last message before this prompt (null = it's the first). */
   | {
       kind: 'user';
       key: string;
@@ -31,12 +41,15 @@ export type Item =
       files: UserFile[];
       forkPoint: string | null;
     }
-  | { kind: 'command'; key: string; name: string; args: string }
+  | { kind: 'command'; key: string; name: string; args: string; forkPoint: string | null }
   | { kind: 'command-output'; key: string; text: string }
-  | { kind: 'text'; key: string; text: string }
-  | { kind: 'thinking'; key: string; text: string }
-  | { kind: 'tool'; key: string; tool: ToolItem }
-  | { kind: 'result'; key: string; entry: TranscriptEntry }
+  /** at: ISO timestamp of the assistant message the block came from. */
+  | { kind: 'text'; key: string; text: string; at?: string }
+  | { kind: 'thinking'; key: string; text: string; at?: string }
+  | { kind: 'tool'; key: string; tool: ToolItem; at?: string }
+  | { kind: 'result'; key: string; entry: TranscriptEntry; turn?: TurnInfo }
+  /** Footer of a turn that has no result line (sessions restored from disk keep none). open = the last turn, maybe still running. */
+  | { kind: 'turn-end'; key: string; turn: TurnInfo; open: boolean }
   | { kind: 'notice'; key: string; text: string; tone: 'muted' | 'warning' | 'error' };
 
 const TOOL_USE_TYPES = new Set(['tool_use', 'server_tool_use', 'mcp_tool_use']);
@@ -56,6 +69,8 @@ export function buildItems(entries: TranscriptEntry[]): Item[] {
   }
 
   const tools = new Map<string, ToolItem>();
+  /** uuid of the main thread's last message, where the final turn's fork point lies. */
+  let lastMainMessage: string | null = null;
   const build = (list: TranscriptEntry[], nested: boolean, prefix: string): Item[] => {
     const items: Item[] = [];
     let lastMessage: string | null = null;
@@ -65,18 +80,19 @@ export function buildItems(entries: TranscriptEntry[]): Item[] {
       if ((e.type === 'user' || e.type === 'assistant') && e.uuid) lastMessage = e.uuid;
       if (e.type === 'assistant') {
         const content = e.message?.content;
+        const at = typeof e.timestamp === 'string' ? e.timestamp : undefined;
         if (typeof content === 'string') {
-          if (content.trim()) items.push({ kind: 'text', key, text: content });
+          if (content.trim()) items.push({ kind: 'text', key, text: content, at });
           return;
         }
         (content ?? []).forEach((b: any, j: number) => {
           const k = `${key}:${j}`;
-          if (b.type === 'text' && b.text?.trim()) items.push({ kind: 'text', key: k, text: b.text });
-          else if (b.type === 'thinking' && b.thinking?.trim()) items.push({ kind: 'thinking', key: k, text: b.thinking });
+          if (b.type === 'text' && b.text?.trim()) items.push({ kind: 'text', key: k, text: b.text, at });
+          else if (b.type === 'thinking' && b.thinking?.trim()) items.push({ kind: 'thinking', key: k, text: b.thinking, at });
           else if (TOOL_USE_TYPES.has(b.type)) {
             const tool: ToolItem = { id: b.id, name: b.name, input: b.input ?? {}, children: [] };
             tools.set(b.id, tool);
-            items.push({ kind: 'tool', key: b.id, tool });
+            items.push({ kind: 'tool', key: b.id, tool, at });
           }
         });
         if (e.error && typeof e.error === 'string') items.push({ kind: 'notice', key: `${key}:err`, text: `API 错误：${e.error}`, tone: 'error' });
@@ -105,6 +121,7 @@ export function buildItems(entries: TranscriptEntry[]): Item[] {
         if (item) items.push(item);
       }
     });
+    if (!nested) lastMainMessage = lastMessage;
     return items;
   };
 
@@ -115,7 +132,40 @@ export function buildItems(entries: TranscriptEntry[]): Item[] {
     const tool = tools.get(parent);
     if (tool) tool.children = build(list, true, `${parent}:`);
   }
-  return main;
+  return addTurnFooters(main, lastMainMessage);
+}
+
+/**
+ * Splits the main thread into turns (a prompt and everything up to the next one) and gives each turn
+ * that produced output a footer: its result line when there is one, else a turn-end item.
+ * A turn ends just before the next prompt, so that prompt's forkPoint is the turn's last message.
+ */
+function addTurnFooters(items: Item[], lastMessage: string | null): Item[] {
+  const out: Item[] = [];
+  let turn: { key: string; texts: string[]; output: boolean; result: number | null; at: string | null } | null = null;
+  const close = (forkPoint: string | null, open: boolean) => {
+    if (!turn?.output) return;
+    const info: TurnInfo = { text: turn.texts.join('\n\n'), forkPoint, time: turn.at };
+    const result = turn.result === null ? null : out[turn.result];
+    if (result?.kind === 'result') out[turn.result!] = { ...result, turn: info };
+    else out.push({ kind: 'turn-end', key: `${turn.key}:end`, turn: info, open });
+  };
+  for (const item of items) {
+    if (item.kind === 'user' || item.kind === 'command') {
+      close(item.forkPoint, false);
+      turn = { key: item.key, texts: [], output: false, result: null, at: null };
+    } else if (turn) {
+      if (item.kind === 'text') turn.texts.push(item.text);
+      if (item.kind === 'text' || item.kind === 'thinking' || item.kind === 'tool') {
+        turn.output = true;
+        if (item.at) turn.at = item.at;
+      }
+      if (item.kind === 'result') turn.result = out.length;
+    }
+    out.push(item);
+  }
+  close(lastMessage, true);
+  return out;
 }
 
 function toolResult(block: any): ToolResult {
@@ -154,7 +204,7 @@ function userTextItems(raw: string, key: string, synthetic: boolean, images: str
   const cmd = text.match(/<command-name>([\s\S]*?)<\/command-name>/);
   if (cmd) {
     const args = text.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1] ?? '';
-    return [{ kind: 'command', key, name: cmd[1].trim(), args: args.trim() }];
+    return [{ kind: 'command', key, name: cmd[1].trim(), args: args.trim(), forkPoint }];
   }
   const out = text.match(/^<local-command-(stdout|stderr)>([\s\S]*?)<\/local-command-\1>$/);
   if (out) {
@@ -165,7 +215,7 @@ function userTextItems(raw: string, key: string, synthetic: boolean, images: str
   if (synthetic) return [];
   // A prompt typed as "/name args" (live echo; on disk it's stored in the <command-name> form above).
   const slash = !images.length && !files.length && text.match(/^\/([\w:.-]+)(?:\s+([\s\S]*))?$/);
-  if (slash) return [{ kind: 'command', key, name: slash[1], args: slash[2]?.trim() ?? '' }];
+  if (slash) return [{ kind: 'command', key, name: slash[1], args: slash[2]?.trim() ?? '', forkPoint }];
   return [{ kind: 'user', key, text, images, files, forkPoint }];
 }
 

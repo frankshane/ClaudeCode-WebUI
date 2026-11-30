@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
@@ -23,6 +24,8 @@ const { values: args } = parseArgs({
     debug: { type: 'boolean', default: false },
     /** Require the access token (from ~/.ccwebui/token). Setting CCWEBUI_TOKEN turns it on too. */
     token: { type: 'boolean', default: false },
+    /** Open the UI in the default browser once the server is listening. */
+    open: { type: 'boolean', default: false },
   },
 });
 const port = Number(args.port);
@@ -48,6 +51,8 @@ app.use('/api/*', async (c, next) => {
   await next();
 });
 app.route('/api', createApi(manager, version));
+// An unknown API route is a 404, not the app's HTML (which a page newer than this server would choke on).
+app.all('/api/*', (c) => c.json({ error: `服务端没有这个接口：${new URL(c.req.url).pathname}，可能需要重启 CC WebUI 服务` }, 404));
 app.onError((err, c) => {
   console.error('[ccwebui] request failed:', err);
   return c.json({ error: err.message }, 500);
@@ -65,7 +70,30 @@ const server = serve({ fetch: app.fetch, hostname: HOST, port }, () => {
       ? '已开启令牌校验，令牌来自环境变量 CCWEBUI_TOKEN'
       : '已开启令牌校验，令牌保存在 ~/.ccwebui/token';
   console.log(`  ${note}，Ctrl+C 退出\n`);
+  if (args.open) openInBrowser(`http://${HOST}:${port}/${hash}`);
 });
+
+server.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code !== 'EADDRINUSE') throw err;
+  // Most likely an earlier copy of this server; show what it serves rather than failing silently.
+  console.error(`\n  端口 ${port} 已被占用，可能已经有一个 CC WebUI 在运行。`);
+  console.error(`  直接打开 http://${HOST}:${port}/ 试试；如果打不开，请关掉占用端口的程序，或用 --port 换一个端口。\n`);
+  process.exitCode = 1;
+});
+
+/** Hands the URL to the OS's default browser. */
+function openInBrowser(url: string): void {
+  const [cmd, cmdArgs] =
+    process.platform === 'win32'
+      ? ['cmd', ['/c', 'start', '""', url]]
+      : process.platform === 'darwin'
+        ? ['open', [url]]
+        : ['xdg-open', [url]];
+  // Verbatim, or Node escapes start's empty "" title into something cmd misreads. The URL has no spaces or &.
+  spawn(cmd, cmdArgs, { stdio: 'ignore', detached: true, windowsHide: true, windowsVerbatimArguments: true })
+    .on('error', () => console.log(`  无法自动打开浏览器，请手动访问上面的地址。`))
+    .unref();
+}
 
 // ---- WebSocket ----
 
@@ -153,6 +181,8 @@ function onConnection(ws: WebSocket): void {
         return withLive(msg.liveId, (l) => l.close());
       case 'refreshContext':
         return withLive(msg.liveId, (l) => l.refreshContext());
+      case 'stopTask':
+        return withLive(msg.liveId, (l) => l.stopTask(msg.taskId));
     }
   });
 
@@ -170,3 +200,5 @@ function shutdown() {
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+// Closing the console window on Windows arrives as SIGHUP; still shut the Claude Code processes down cleanly.
+process.on('SIGHUP', shutdown);
