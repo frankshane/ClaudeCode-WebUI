@@ -231,6 +231,25 @@ body {
   padding-block: 0.45em;
 }
 
+/* KaTeX math: its default 1.21em looks oversized next to Inter; long display formulas scroll sideways. */
+.chat-md .katex {
+  font-size: 1.1em;
+}
+.chat-md .katex-display {
+  margin-block: 0.9em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.2em;
+  scrollbar-width: thin;
+}
+.chat-md .katex-display > .katex {
+  font-size: 1.15em;
+}
+.chat-md .katex-error {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+}
+
 .prose a {
   text-decoration-color: color-mix(in srgb, var(--c-accent) 45%, transparent);
   text-underline-offset: 3px;

@@ -64,30 +64,75 @@ export async function savedCostTotal(sessionId: string): Promise<number> {
 /**
  * The session transcript as the live stream would have shaped it.
  *
- * getSessionMessages() returns system entries as a bare `{type, uuid}`, so
- * their subtype and payload (slash-command output, compaction markers…) are
- * restored from the raw file here.
+ * getSessionMessages() returns system entries as a bare `{type, uuid}`, and
+ * user entries without the tool's structured output, so their subtype and
+ * payload (slash-command output, compaction markers…) and the slimmed
+ * `tool_use_result` are restored from the raw file here.
  */
 export async function loadTranscript(sessionId: string, dir: string): Promise<TranscriptEntry[]> {
   const messages = (await getSessionMessages(sessionId, { dir, includeSystemMessages: true })) as TranscriptEntry[];
-  if (!messages.some((m) => m.type === 'system')) return messages;
-
   const file = (await sessionFiles()).get(sessionId);
   if (!file) return messages;
-  const raw = new Map<string, any>();
-  for await (const e of readTranscript(file, (l) => l.includes('"type":"system"'))) {
-    if (e.type === 'system' && e.uuid) raw.set(e.uuid, e);
+
+  const systems = new Map<string, any>();
+  const results = new Map<string, Record<string, unknown>>();
+  for await (const e of readTranscript(file, (l) => l.includes('"type":"system"') || l.includes('"toolUseResult":{'))) {
+    if (!e.uuid) continue;
+    if (e.type === 'system') systems.set(e.uuid, e);
+    else if (e.type === 'user' && e.toolUseResult) {
+      const slim = slimToolResult(e.toolUseResult);
+      if (slim) results.set(e.uuid, slim);
+    }
   }
   const out: TranscriptEntry[] = [];
   for (const m of messages) {
+    if (m.type === 'user') {
+      const result = m.uuid ? results.get(m.uuid) : undefined;
+      out.push(result ? { ...m, tool_use_result: result } : m);
+      continue;
+    }
     if (m.type !== 'system' || m.subtype) {
       out.push(m);
       continue;
     }
-    const restored = m.uuid ? restoreSystem(raw.get(m.uuid)) : null;
+    const restored = m.uuid ? restoreSystem(systems.get(m.uuid)) : null;
     if (restored) out.push({ ...m, ...restored });
   }
   return out;
+}
+
+/** The parts of a tool's structured output the UI reads: file changes (Write/Edit) and subagent outcomes (Agent). */
+const RESULT_KEYS = [
+  'type',
+  'filePath',
+  'structuredPatch',
+  'status',
+  'isAsync',
+  'agentId',
+  'agentType',
+  'totalToolUseCount',
+  'totalDurationMs',
+  'totalTokens',
+] as const;
+
+/**
+ * A tool's structured output without its bulk: Write/Edit carry the whole file before and after
+ * (`originalFile`, `content`), which the UI never shows and which would bloat every transcript sent to it.
+ */
+export function slimToolResult(result: unknown): Record<string, unknown> | null {
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+  const r = result as Record<string, unknown>;
+  const slim: Record<string, unknown> = {};
+  for (const key of RESULT_KEYS) if (r[key] !== undefined) slim[key] = r[key];
+  // A Write that created its file has an empty patch; keep how many lines it wrote instead of the text.
+  if (r.type === 'create' && typeof r.content === 'string') slim.lineCount = countLines(r.content);
+  return Object.keys(slim).length > 0 ? slim : null;
+}
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  const n = text.split('\n').length;
+  return text.endsWith('\n') ? n - 1 : n;
 }
 
 /** Maps an on-disk system entry to the live SDK message shape, or null to drop it. */

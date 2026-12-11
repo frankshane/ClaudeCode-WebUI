@@ -21,19 +21,23 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { Attachment, EffortLevel, FileMatch, ModelInfo, PermissionMode, SlashCommand } from '../../../shared/protocol.ts';
+import { isAgentWork, type Attachment, type EffortLevel, type FileMatch, type ModelInfo, type PermissionMode, type SlashCommand } from '../../../shared/protocol.ts';
 import { api } from '../lib/api.ts';
 import { commandSuggestions, fileSuggestions, findTrigger, type Suggestion, type Trigger } from '../lib/completion.ts';
+import { loadAttachments, loadDraft, saveAttachments, saveDraft } from '../lib/drafts.ts';
+import { primeNotifications } from '../lib/notify.ts';
 import {
   currentMode,
-  interrupt,
+  draftKeyOf,
   sendText,
   setEffort,
   setModel,
   setPermissionMode,
   showNotice,
+  stopAll,
   takePrefill,
   useStore,
+  warmUp,
 } from '../lib/store.ts';
 import {
   ALL_EFFORTS,
@@ -64,8 +68,9 @@ const IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp
 export function Composer({ variant = 'dock' }: { variant?: 'hero' | 'dock' }) {
   const hero = variant === 'hero';
   const placement: Placement = hero ? 'auto' : 'top';
-  const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const draftKey = useStore(draftKeyOf);
+  const [text, setTextState] = useState(() => loadDraft(draftKey));
+  const [attachments, setAttachments] = useState<Attachment[]>(() => loadAttachments(draftKey));
   const [cursor, setCursor] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
   const [active, setActive] = useState(0);
@@ -79,7 +84,10 @@ export function Composer({ variant = 'dock' }: { variant?: 'hero' | 'dock' }) {
   const cwd = useStore((s) => s.view?.cwd ?? null);
   const catalog = useStore((s) => s.catalog);
   const prefill = useStore((s) => s.prefill);
-  const busy = live?.status === 'running' || live?.status === 'waiting';
+  const turnBusy = live?.status === 'running' || live?.status === 'waiting';
+  // Subagents still working in the background after the turn: the stop button stays until they're done too.
+  const agentsBusy = useStore((s) => s.tasks.filter(isAgentWork).length);
+  const busy = turnBusy || agentsBusy > 0;
   const canSend = !!cwd && (!!text.trim() || attachments.length > 0);
 
   useLayoutEffect(() => {
@@ -88,6 +96,46 @@ export function Composer({ variant = 'dock' }: { variant?: 'hero' | 'dock' }) {
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, hero ? 360 : 300)}px`;
   }, [text, hero]);
+
+  // Unsent text is kept per chat (drafts.ts). Writes are debounced, and flushed when leaving the chat or the page.
+  const draftKeyRef = useRef(draftKey);
+  const unsaved = useRef<{ key: string | null; text: string } | null>(null);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flushDraft = () => {
+    clearTimeout(saveTimer.current);
+    if (unsaved.current) saveDraft(unsaved.current.key, unsaved.current.text);
+    unsaved.current = null;
+  };
+  /** Every edit of the text goes through here (restoring a draft doesn't). */
+  const setText = (value: string) => {
+    setTextState(value);
+    unsaved.current = { key: draftKeyRef.current, text: value };
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(flushDraft, 300);
+    // Typing into a session shown from disk starts its Claude Code process, so it's ready by the time you send.
+    if (value.trim()) warmUp();
+  };
+
+  // Another chat: put this one's draft away and bring that one's out. Runs before the prefill effect below,
+  // so an edited prompt landing in a just-opened chat wins over that chat's old draft.
+  useEffect(() => {
+    if (draftKeyRef.current === draftKey) return;
+    flushDraft();
+    draftKeyRef.current = draftKey;
+    const restored = loadDraft(draftKey);
+    setTextState(restored);
+    setCursor(restored.length);
+    setAttachments(loadAttachments(draftKey));
+    setDismissed(null);
+  }, [draftKey]);
+  useEffect(() => saveAttachments(draftKeyRef.current, attachments), [attachments]);
+  useEffect(() => {
+    window.addEventListener('pagehide', flushDraft);
+    return () => {
+      window.removeEventListener('pagehide', flushDraft);
+      flushDraft();
+    };
+  }, []);
 
   useEffect(() => {
     if (!prefill) return;
@@ -178,11 +226,16 @@ export function Composer({ variant = 'dock' }: { variant?: 'hero' | 'dock' }) {
         showNotice(`无法添加 ${f.name}：${err instanceof Error ? err.message : err}`);
       }
     }
-    if (added.length) setAttachments((a) => [...a, ...added]);
+    if (added.length) {
+      setAttachments((a) => [...a, ...added]);
+      warmUp();
+    }
   };
 
   const submit = () => {
     if (!canSend) return;
+    // A user gesture: the moment browsers allow asking for notification permission and starting audio.
+    primeNotifications();
     sendText(text, attachments);
     setText('');
     setAttachments([]);
@@ -226,9 +279,11 @@ export function Composer({ variant = 'dock' }: { variant?: 'hero' | 'dock' }) {
 
   const placeholder = !cwd
     ? '先在上方选择一个项目文件夹'
-    : busy
+    : turnBusy
       ? 'Claude 正在工作，新消息会排队发送…'
-      : hero
+      : agentsBusy > 0
+        ? `${agentsBusy} 个子智能体在后台工作，可以继续发消息…`
+        : hero
         ? '描述你想让 Claude 做的事，/ 调用命令与 skill，@ 引用文件'
         : '回复 Claude…（/ 命令，@ 引用文件，Shift+Enter 换行）';
 
@@ -317,8 +372,14 @@ export function Composer({ variant = 'dock' }: { variant?: 'hero' | 'dock' }) {
         {busy ? (
           <button
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-fg text-bg shadow-sm transition-all hover:opacity-85 active:scale-95"
-            title="中断"
-            onClick={interrupt}
+            title={
+              agentsBusy === 0
+                ? '中断'
+                : turnBusy
+                  ? `中断，并停止后台的 ${agentsBusy} 个子智能体`
+                  : `停止后台的 ${agentsBusy} 个子智能体（Enter 仍可发送消息）`
+            }
+            onClick={stopAll}
           >
             <Square size={13} fill="currentColor" />
           </button>

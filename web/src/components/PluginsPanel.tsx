@@ -268,7 +268,7 @@ function installs(n: number): string {
   return n >= 10_000 ? `${(n / 10_000).toFixed(1).replace(/\.0$/, '')}万次安装` : `${n.toLocaleString('en-US')}次安装`;
 }
 
-function Toggle({ on }: { on: boolean }) {
+export function Toggle({ on }: { on: boolean }) {
   return (
     <span className={`relative block h-5 w-9 rounded-full transition-colors ${on ? 'bg-accent' : 'bg-line'}`}>
       <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-all ${on ? 'left-[1.125rem]' : 'left-0.5'}`} />

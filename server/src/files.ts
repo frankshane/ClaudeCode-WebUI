@@ -7,7 +7,7 @@ import type { FileMatch } from '../../shared/protocol.ts';
 const run = promisify(execFile);
 const CACHE_MS = 30_000;
 const MAX_FILES = 50_000;
-const SKIP_DIRS = new Set([
+export const SKIP_DIRS = new Set([
   '.git',
   'node_modules',
   'dist',

@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import {
   ArrowDownWideNarrow,
+  Bell,
+  BellOff,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,13 +17,15 @@ import {
   PanelLeftClose,
   Pencil,
   Search,
+  Settings,
   SquarePen,
   Sun,
   Tag,
   Trash,
 } from 'lucide-react';
 import type { LiveInfo, SDKSessionInfo } from '../../../shared/protocol.ts';
-import { baseName, shortTime } from '../lib/format.ts';
+import { baseName, sessionTitle, shortTime } from '../lib/format.ts';
+import { refreshPermission, setDesktop, setSound, useNotify } from '../lib/notify.ts';
 import {
   addProject,
   deleteSession,
@@ -30,6 +34,7 @@ import {
   newChat,
   openSearch,
   openSession,
+  openSettings,
   renameSession,
   setAllCollapsed,
   setSortBy,
@@ -46,10 +51,7 @@ import { setTheme, useTheme } from '../lib/theme.ts';
 import { Dropdown } from './Dropdown.tsx';
 import { ClaudeCodeLogo } from './Logo.tsx';
 import { OpenFolder } from './OpenFolder.tsx';
-
-export function sessionTitle(s: SDKSessionInfo): string {
-  return s.customTitle || s.summary || s.firstPrompt || '（无标题）';
-}
+import { Toggle } from './PluginsPanel.tsx';
 
 /** Sessions shown per folder before "show more". */
 const PAGE = 8;
@@ -161,8 +163,13 @@ export function Sidebar() {
         )}
       </nav>
 
-      <div className="flex h-12 shrink-0 items-center border-t border-line px-3">
+      <div className="flex h-12 shrink-0 items-center gap-1.5 border-t border-line px-3">
         <ThemeToggle />
+        <button className={iconBtn} title="Claude Code 设置（API 地址、令牌、模型映射）" onClick={openSettings}>
+          <Settings size={15} />
+        </button>
+        <div className="flex-1" />
+        <NotifyMenu />
       </div>
     </aside>
   );
@@ -184,7 +191,7 @@ function FolderNode(props: {
 
   return (
     <div className="mb-1">
-      <div className="group flex h-9 items-center rounded-lg pr-1 transition-colors hover:bg-sunken/70">
+      <div className="group flex h-9 items-center rounded-lg pr-1 transition-colors hover:bg-sunken/70 has-[[data-open]]:bg-sunken/70">
         <button
           className="flex h-full min-w-0 flex-1 items-center gap-2 pl-2 text-left"
           title={folder.cwd}
@@ -198,7 +205,7 @@ function FolderNode(props: {
           <span className="truncate text-sm font-medium text-fg/90">{baseName(folder.cwd)}</span>
           {busy && <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent" />}
         </button>
-        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100">
+        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 has-[[data-open]]:opacity-100">
           <button className={iconBtn} title="在此文件夹新建会话" onClick={() => newChat(folder.cwd)}>
             <SquarePen size={14} />
           </button>
@@ -320,7 +327,7 @@ function SessionRow(props: {
       className={`group flex h-9 cursor-pointer items-center gap-2 rounded-lg pr-1 pl-9 transition-colors ${
         active
           ? 'bg-panel font-medium text-fg shadow-card ring-1 ring-line/70 dark:bg-sunken dark:ring-transparent'
-          : 'text-fg/85 hover:bg-sunken/70'
+          : 'text-fg/85 hover:bg-sunken/70 has-[[data-open]]:bg-sunken/70'
       }`}
       onClick={onClick}
       onKeyDown={(e) => e.key === 'Enter' && onClick?.()}
@@ -340,10 +347,10 @@ function SessionRow(props: {
         />
       )}
       {time !== undefined && (
-        <span className={`shrink-0 text-[0.6875rem] font-normal tabular-nums text-faint ${session ? 'group-hover:hidden' : ''}`}>{shortTime(time)}</span>
+        <span className={`shrink-0 text-[0.6875rem] font-normal tabular-nums text-faint ${session ? 'group-hover:hidden group-has-[[data-open]]:hidden' : ''}`}>{shortTime(time)}</span>
       )}
       {session && (
-        <div className="hidden shrink-0 group-hover:block" onClick={(e) => e.stopPropagation()}>
+        <div className="hidden shrink-0 group-hover:block has-[[data-open]]:block" onClick={(e) => e.stopPropagation()}>
           <Dropdown
             placement="bottom"
             align="right"
@@ -437,6 +444,54 @@ function InlineInput(props: {
         </button>
       </div>
     </div>
+  );
+}
+
+/** Footer bell: whether to notify (system notification, chime) when Claude finishes or needs approval. */
+function NotifyMenu() {
+  const { desktop, sound, permission } = useNotify();
+  const on = (desktop && permission === 'granted') || sound;
+  const blocked = desktop && (permission === 'denied' || permission === 'unsupported');
+  const row = (label: string, hint: string, value: boolean, onToggle: () => void) => (
+    <button className="flex w-full items-center gap-3 rounded-lg px-2 py-2 text-left transition-colors hover:bg-sunken" onClick={onToggle}>
+      <span className="min-w-0 flex-1">
+        <span className="block text-sm">{label}</span>
+        <span className="block text-xs text-muted">{hint}</span>
+      </span>
+      <Toggle on={value} />
+    </button>
+  );
+  return (
+    <Dropdown
+      placement="top"
+      align="right"
+      className={iconBtn}
+      title="完成提醒"
+      panelClassName="w-64 p-1"
+      onOpen={refreshPermission}
+      trigger={() => (on ? <Bell size={15} /> : <BellOff size={15} />)}
+    >
+      {() => (
+        <>
+          <div className="px-2 pt-1.5 pb-1 text-xs font-medium text-muted">Claude 完成或需要你确认时提醒</div>
+          {row('系统通知', '显示在系统通知中心，点击回到对应会话', desktop, () => setDesktop(!desktop))}
+          {blocked && (
+            <div className="mx-2 mb-1 rounded-md bg-amber-500/12 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+              {permission === 'unsupported'
+                ? '这个浏览器不支持系统通知。'
+                : '浏览器已禁止这个页面发通知：点地址栏左侧的图标，在网站设置里把「通知」改成允许。'}
+            </div>
+          )}
+          {desktop && permission === 'default' && (
+            <div className="mx-2 mb-1 text-xs text-muted">浏览器会询问是否允许通知（也会在第一次发送消息时询问）。</div>
+          )}
+          {row('提示音', '开启时先播放一次试听', sound, () => setSound(!sound))}
+          <div className="mx-2 mt-1 mb-1.5 border-t border-line pt-1.5 text-xs leading-relaxed text-muted">
+            正在看的会话不会重复提醒；后台运行的会话也会提醒。关闭页面后不再提醒。
+          </div>
+        </>
+      )}
+    </Dropdown>
   );
 }
 

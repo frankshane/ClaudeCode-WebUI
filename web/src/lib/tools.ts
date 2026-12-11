@@ -23,6 +23,34 @@ export interface ToolDescription {
 
 export const AGENT_TOOLS = new Set(['Agent', 'Task']);
 
+/**
+ * A subagent's report from its Agent tool result, without what Claude Code wraps it in for the model: the
+ * "[Subagent hand-back] … The report follows:" preamble, the indent on every report line, and the
+ * agentId / <usage> trailer.
+ */
+export function agentReport(text: string): string {
+  // A background subagent's tool result is only the launch receipt; its report comes later, by notification.
+  if (isAsyncLaunch(text)) return '';
+  const lines = text
+    .replace(/^\s*\[Subagent hand-back\][\s\S]*?The report follows:[^\S\n]*\n?/, '')
+    .replace(/<usage>[\s\S]*?<\/usage>/g, '')
+    .replace(/^[^\S\n]*agentId: [^\n]*$/gm, '')
+    .trimEnd()
+    .split('\n');
+  const lead = (line: string) => line.length - line.trimStart().length;
+  const indent = Math.min(...lines.filter((l) => l.trim()).map(lead));
+  if (!Number.isFinite(indent) || indent === 0) return lines.join('\n').trim();
+  return lines
+    .map((l) => l.slice(Math.min(indent, lead(l))))
+    .join('\n')
+    .trim();
+}
+
+/** The Agent tool's answer when it started the subagent in the background rather than waiting for it. */
+export function isAsyncLaunch(text: string): boolean {
+  return /^\s*Async agent launched successfully/.test(text);
+}
+
 /** Icon + one-line summary shown in a collapsed tool card. */
 export function describeTool(name: string, input: any): ToolDescription {
   const i = input ?? {};

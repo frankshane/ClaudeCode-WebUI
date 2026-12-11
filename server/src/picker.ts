@@ -9,19 +9,28 @@ import type { PickFolderResult } from '../../shared/protocol.ts';
  * shows the dialog (Explorer on Windows, Finder on macOS, zenity/kdialog on Linux) and returns the choice.
  */
 
-const TITLE = '选择项目文件夹';
+/** What the folder is for: a project to work in, or the folder holding Claude Code's settings.json. */
+export type PickPurpose = 'project' | 'settings';
+
+const TITLES: Record<PickPurpose, string> = {
+  project: '选择项目文件夹',
+  settings: '选择 settings.json 所在的文件夹',
+};
 
 /** The newest request; an older one still starting up gives way to it. */
 let latest: string | null = null;
 /** The dialog on screen. Only one at a time: a new request replaces it (say, one lost behind other windows). */
 let active: { id: string; child: ChildProcess } | null = null;
 
-/** Shows the dialog, starting in the folder that contains `near` (the current project) when there is one. */
-export async function pickFolder(id: string, near?: string): Promise<PickFolderResult> {
+/**
+ * Shows the dialog. For a project it starts in the folder containing `near` (the current project); for settings,
+ * `near` is the current settings file and it starts in that file's folder.
+ */
+export async function pickFolder(id: string, near?: string, purpose: PickPurpose = 'project'): Promise<PickFolderResult> {
   latest = id;
-  const start = await startDir(near);
+  const start = await startDir(near, purpose);
   if (latest !== id) return { status: 'cancelled' };
-  const launch = launcher(start);
+  const launch = launcher(start, TITLES[purpose]);
   if (!launch) return { status: 'unavailable', reason: '这个系统上没有可用的文件夹选择窗口' };
   cancelPick();
   return launch(id);
@@ -35,8 +44,9 @@ export function cancelPick(id?: string): void {
   active = null;
 }
 
-async function startDir(near?: string): Promise<string> {
-  for (const dir of near ? [dirname(near), near] : []) {
+async function startDir(near: string | undefined, purpose: PickPurpose): Promise<string> {
+  const candidates = !near ? [] : purpose === 'settings' ? [dirname(near)] : [dirname(near), near];
+  for (const dir of candidates) {
     if (await isDir(dir)) return dir;
   }
   return homedir();
@@ -48,14 +58,14 @@ async function isDir(path: string): Promise<boolean> {
 
 type Launch = (id: string) => Promise<PickFolderResult>;
 
-function launcher(start: string): Launch | null {
+function launcher(start: string, title: string): Launch | null {
   switch (process.platform) {
     case 'win32':
-      return (id) => windows(id, start);
+      return (id) => windows(id, start, title);
     case 'darwin':
-      return (id) => mac(id, start);
+      return (id) => mac(id, start, title);
     case 'linux':
-      return process.env.DISPLAY || process.env.WAYLAND_DISPLAY ? (id) => linux(id, start) : null;
+      return process.env.DISPLAY || process.env.WAYLAND_DISPLAY ? (id) => linux(id, start, title) : null;
     default:
       return null;
   }
@@ -199,13 +209,13 @@ $owner.Close()
 if ($path) { 'OK:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($path)) } else { 'CANCEL' }
 `;
 
-async function windows(id: string, start: string): Promise<PickFolderResult> {
+async function windows(id: string, start: string, title: string): Promise<PickFolderResult> {
   const encoded = Buffer.from(WINDOWS_SCRIPT, 'utf16le').toString('base64');
   const r = await run(
     id,
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-    { CCWEBUI_PICK_TITLE: TITLE, CCWEBUI_PICK_START: start },
+    { CCWEBUI_PICK_TITLE: title, CCWEBUI_PICK_START: start },
   );
   if (r.killed) return { status: 'cancelled' };
   const out = r.stdout.trim().split(/\r?\n/).pop() ?? '';
@@ -216,12 +226,12 @@ async function windows(id: string, start: string): Promise<PickFolderResult> {
 
 // ---- macOS: Finder's "choose folder" ----
 
-async function mac(id: string, start: string): Promise<PickFolderResult> {
+async function mac(id: string, start: string, title: string): Promise<PickFolderResult> {
   const script = [
     'on run argv',
     // Brings osascript forward so the dialog doesn't open behind the browser.
     'activate',
-    `return POSIX path of (choose folder with prompt "${TITLE}" default location (POSIX file (item 1 of argv)))`,
+    `return POSIX path of (choose folder with prompt "${title}" default location (POSIX file (item 1 of argv)))`,
     'end run',
   ];
   const r = await run(id, 'osascript', [...script.flatMap((line) => ['-e', line]), start]);
@@ -232,10 +242,10 @@ async function mac(id: string, start: string): Promise<PickFolderResult> {
 
 // ---- Linux: zenity (GNOME) or kdialog (KDE) ----
 
-async function linux(id: string, start: string): Promise<PickFolderResult> {
+async function linux(id: string, start: string, title: string): Promise<PickFolderResult> {
   const tools: Array<[string, string[]]> = [
-    ['zenity', ['--file-selection', '--directory', `--title=${TITLE}`, `--filename=${start}/`]],
-    ['kdialog', ['--getexistingdirectory', start, '--title', TITLE]],
+    ['zenity', ['--file-selection', '--directory', `--title=${title}`, `--filename=${start}/`]],
+    ['kdialog', ['--getexistingdirectory', start, '--title', title]],
   ];
   for (const [file, args] of tools) {
     const r = await run(id, file, args);

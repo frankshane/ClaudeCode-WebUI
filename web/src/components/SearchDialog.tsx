@@ -2,9 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { LoaderCircle, Search, X } from 'lucide-react';
 import type { SearchHit } from '../../../shared/protocol.ts';
 import { api } from '../lib/api.ts';
-import { baseName, shortTime } from '../lib/format.ts';
+import { baseName, sessionTitle, shortTime } from '../lib/format.ts';
 import { closeSearch, openSession, useStore } from '../lib/store.ts';
-import { sessionTitle } from './Sidebar.tsx';
 
 /** Ctrl+K palette: instant title/tag/folder filter plus debounced full-text search. */
 export function SearchDialog() {

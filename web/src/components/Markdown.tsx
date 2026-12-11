@@ -1,23 +1,33 @@
 import { memo, useMemo, useState, type ComponentProps, type ReactNode } from 'react';
-import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown';
+import ReactMarkdown, { type Components, type ExtraProps, type Options } from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
+import rehypeKatex from 'rehype-katex';
 import remarkGfm from 'remark-gfm';
+import remarkMath from 'remark-math';
 import { Eye, EyeOff } from 'lucide-react';
 import 'highlight.js/styles/github-dark.css';
+import 'katex/dist/katex.min.css';
+import { normalizeMath } from '../lib/math.ts';
 
-const remarkPlugins = [remarkGfm];
-const rehypePlugins = [rehypeHighlight];
+type PluggableList = NonNullable<Options['remarkPlugins']>;
+
+// Single-dollar math is off so prices stay text; normalizeMath rewrites real `$…$` math to `$$…$$` first.
+const remarkPlugins: PluggableList = [remarkGfm, [remarkMath, { singleDollarTextMath: false }]];
+// KaTeX before highlighting, so math blocks are rendered rather than treated as code in an unknown language.
+const rehypePlugins: PluggableList = [[rehypeKatex, { strict: false }], rehypeHighlight];
 
 const components: Components = {
   a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
   pre: Pre,
 };
 
+
 export const Markdown = memo(function Markdown({ text, className = '' }: { text: string; className?: string }) {
+  const source = useMemo(() => normalizeMath(text), [text]);
   return (
     <div className={`chat-md prose prose-sm max-w-none break-words prose-p:my-2 prose-pre:my-2.5 ${className}`}>
       <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components}>
-        {text}
+        {source}
       </ReactMarkdown>
     </div>
   );

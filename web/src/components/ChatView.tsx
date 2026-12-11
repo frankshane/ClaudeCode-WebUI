@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } fro
 import { Check, ChevronDown, FolderOpen, FolderPlus, LoaderCircle, PanelLeftOpen, SquarePen, WifiOff, X } from 'lucide-react';
 import type { LiveInfo } from '../../../shared/protocol.ts';
 import { buildItems, type Item } from '../lib/transcript.ts';
-import { baseName, cliDuration, cliTokens, SPINNER_VERBS, STATUS_LABELS, thinkingPhrase } from '../lib/format.ts';
+import { baseName, cliDuration, cliTokens, sessionTitle, SPINNER_VERBS, STATUS_LABELS, thinkingPhrase } from '../lib/format.ts';
 import {
   addProject,
   currentMode,
@@ -15,13 +15,15 @@ import {
   useProjectOptions,
   useStore,
 } from '../lib/store.ts';
+import { CrewContext } from './AgentAvatar.tsx';
+import { AGENT_WINDOW_W, AgentsButton, AgentWindow, useAutoOpen, useWorkers } from './AgentPanel.tsx';
 import { Composer } from './Composer.tsx';
 import { Dropdown } from './Dropdown.tsx';
 import { ClaudeMark, Wordmark } from './Logo.tsx';
 import { OpenFolder } from './OpenFolder.tsx';
 import { PermissionPanel } from './PermissionPanel.tsx';
-import { sessionTitle } from './Sidebar.tsx';
-import { DraftView, ItemList } from './Transcript.tsx';
+import { CLEAR_OF_NAV, ScrollNav } from './ScrollNav.tsx';
+import { DraftView, draftStartsRecord, ItemList } from './Transcript.tsx';
 
 export function ChatView() {
   const blank = useStore((s) => isBlankChat(s));
@@ -56,7 +58,6 @@ function SidebarReopen() {
 function StartPage() {
   const conn = useStore((s) => s.conn);
   const notice = useStore((s) => s.notice);
-  const version = useStore((s) => s.meta?.claudeCodeVersion);
   return (
     <main className="relative flex min-w-0 flex-1 flex-col overflow-y-auto">
       <div className="absolute top-3 left-3">
@@ -70,11 +71,9 @@ function StartPage() {
             {/* The version hangs off the wordmark's top-right so the logo itself stays centered. */}
             <span className="relative">
               <Wordmark height={56} caret className="h-[min(56px,7.6cqw)] w-auto" />
-              {version && (
-                <span className="absolute top-0 left-full ml-2 rounded-full border border-accent/25 bg-accent/10 px-2 py-0.5 font-mono text-[0.6875rem] font-medium whitespace-nowrap text-accent-strong @max-[38rem]:hidden">
-                  v{version}
-                </span>
-              )}
+              <span className="absolute top-0 left-full ml-2 rounded-full border border-accent/25 bg-accent/10 px-2 py-0.5 font-mono text-[0.6875rem] font-medium whitespace-nowrap text-black dark:text-fg @max-[38rem]:hidden">
+                v1.2
+              </span>
             </span>
           </div>
 
@@ -166,6 +165,7 @@ function Conversation() {
   const pending = useStore((s) => s.pending);
   const conn = useStore((s) => s.conn);
   const notice = useStore((s) => s.notice);
+  const agentsOpen = useStore((s) => s.agentsOpen);
   const title = useStore((s) => {
     const info = s.sessions?.find((x) => x.sessionId === s.view?.sessionId);
     return info ? sessionTitle(info) : null;
@@ -174,7 +174,10 @@ function Conversation() {
   const items = useMemo(() => buildItems(entries), [entries]);
   const todo = useMemo(() => activeTodo(items), [items]);
   const running = live?.status === 'running' || live?.status === 'waiting';
-  const loading = !view.liveId || !!view.reqId;
+  const loading = !!view.reqId || !!view.historyReq;
+  const workers = useWorkers(items, running);
+  useAutoOpen(workers, loading);
+  const crew = useMemo(() => new Map(workers.flatMap((w) => (w.identity ? [[w.id, w.identity] as const] : []))), [workers]);
 
   // Stick to the bottom while the user hasn't scrolled up.
   const scroller = useRef<HTMLDivElement>(null);
@@ -186,72 +189,98 @@ function Conversation() {
   useLayoutEffect(() => {
     stick.current = true;
   }, [view.sessionId]);
+  // Content can also grow on its own (a turn's file list filling in after the server answers, images loading).
+  useEffect(() => {
+    const el = scroller.current;
+    const content = el?.firstElementChild;
+    if (!el || !content) return;
+    const resize = new ResizeObserver(() => {
+      if (stick.current) el.scrollTop = el.scrollHeight;
+    });
+    resize.observe(content);
+    return () => resize.disconnect();
+  }, []);
 
-  const status = live?.status ?? 'starting';
+  // No process: a session shown from disk (no badge), or one being started for it.
+  const status = live?.status ?? (view.reqId ? 'starting' : 'idle');
   return (
-    <main className="flex min-w-0 flex-1 flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-3 px-4">
-        <SidebarReopen />
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="flex shrink-0 items-center gap-1.5 text-sm text-muted">
-            <FolderOpen size={15} className="text-accent/80" /> {baseName(view.cwd)}
-          </span>
-          {title && (
-            <>
-              <span className="text-faint">/</span>
-              <span className="truncate text-sm font-medium">{title}</span>
-            </>
+    <CrewContext.Provider value={crew}>
+      <main className="@container/chat relative flex min-w-0 flex-1 flex-col">
+        <header className="flex h-14 shrink-0 items-center gap-3 px-4">
+          <SidebarReopen />
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="flex shrink-0 items-center gap-1.5 text-sm text-muted">
+              <FolderOpen size={15} className="text-accent/80" /> {baseName(view.cwd)}
+            </span>
+            {title && (
+              <>
+                <span className="text-faint">/</span>
+                <span className="truncate text-sm font-medium">{title}</span>
+              </>
+            )}
+          </div>
+          {conn !== 'open' && <ConnBadge conn={conn} />}
+          {status !== 'idle' && (
+            <span
+              className={`flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
+                status === 'waiting'
+                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                  : status === 'running'
+                    ? 'bg-accent/15 text-accent-strong'
+                    : 'bg-sunken text-muted'
+              }`}
+            >
+              {status !== 'closed' && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />}
+              {STATUS_LABELS[status]}
+            </span>
           )}
-        </div>
-        {conn !== 'open' && <ConnBadge conn={conn} />}
-        {status !== 'idle' && (
-          <span
-            className={`flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ${
-              status === 'waiting'
-                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
-                : status === 'running'
-                  ? 'bg-accent/15 text-accent-strong'
-                  : 'bg-sunken text-muted'
-            }`}
-          >
-            {status !== 'closed' && <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-current" />}
-            {STATUS_LABELS[status]}
-          </span>
-        )}
-      </header>
+          <AgentsButton workers={workers} />
+        </header>
 
-      <div
-        ref={scroller}
-        className="scroll-thin flex-1 overflow-y-auto"
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-        }}
-      >
-        <div className="mx-auto max-w-[46rem] space-y-3 px-5 pt-2 pb-6">
-          {loading && entries.length === 0 ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted">
-              <LoaderCircle size={16} className="animate-spin" /> 正在加载会话…
+        {/* While the subagent window is open the conversation keeps clear of it, if the pane is wide enough to. */}
+        <div
+          className="flex min-h-0 flex-1 flex-col transition-[padding] duration-300 ease-out @max-[52rem]/chat:!pr-0"
+          style={{ paddingRight: agentsOpen ? `calc(${AGENT_WINDOW_W} + 1.5rem)` : 0 }}
+        >
+          <div className="@container relative flex min-h-0 flex-1 flex-col">
+            <div
+              ref={scroller}
+              className="scroll-thin flex-1 overflow-y-auto"
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+              }}
+            >
+              {/* In narrow windows the jump buttons don't fit beside the column, so it makes room on its right. */}
+              <div className="mx-auto max-w-[46rem] space-y-3 px-5 pt-2 pb-6" style={{ paddingRight: CLEAR_OF_NAV }}>
+                {loading && entries.length === 0 ? (
+                  <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted">
+                    <LoaderCircle size={16} className="animate-spin" /> 正在加载会话…
+                  </div>
+                ) : (
+                  <ItemList items={items} running={running} editable={!!view.sessionId} records />
+                )}
+                {draft && <DraftView draft={draft} record={draftStartsRecord(items, running)} />}
+                {live && running && pending.length === 0 && <StatusLine live={live} todo={todo} />}
+              </div>
             </div>
-          ) : (
-            <ItemList items={items} running={running} editable={!!view.sessionId} />
-          )}
-          {draft && <DraftView draft={draft} />}
-          {live && running && pending.length === 0 && <StatusLine live={live} todo={todo} />}
-        </div>
-      </div>
+            <ScrollNav scroller={scroller} stick={stick} />
+          </div>
 
-      <div className="relative mx-auto w-full max-w-[46rem] space-y-2 px-5 pb-5">
-        <div className="pointer-events-none absolute inset-x-0 -top-6 h-6 bg-linear-to-t from-bg to-transparent" />
-        {notice && <Notice text={notice} />}
-        {live?.status === 'closed' && (
-          <div className="text-center text-xs text-muted">Claude Code 进程已结束，发送消息会自动恢复这个会话。</div>
-        )}
-        <BypassBanner />
-        {pending.length > 0 && <PermissionPanel key={pending[0].requestId} request={pending[0]} queued={pending.length - 1} />}
-        <Composer />
-      </div>
-    </main>
+          <div className="relative mx-auto w-full max-w-[46rem] space-y-2 px-5 pb-5">
+            <div className="pointer-events-none absolute inset-x-0 -top-6 h-6 bg-linear-to-t from-bg to-transparent" />
+            {notice && <Notice text={notice} />}
+            {live?.status === 'closed' && (
+              <div className="text-center text-xs text-muted">Claude Code 进程已结束，发送消息会自动恢复这个会话。</div>
+            )}
+            <BypassBanner />
+            {pending.length > 0 && <PermissionPanel key={pending[0].requestId} request={pending[0]} queued={pending.length - 1} />}
+            <Composer />
+          </div>
+        </div>
+        {agentsOpen && <AgentWindow workers={workers} />}
+      </main>
+    </CrewContext.Provider>
   );
 }
 

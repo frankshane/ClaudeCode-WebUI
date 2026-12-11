@@ -13,7 +13,11 @@ export function resolvePlacement(placement: Placement, el: Element | null): 'top
   return below >= PANEL_ROOM || below >= rect.top ? 'bottom' : 'top';
 }
 
-/** A trigger button with a popover panel; closes on outside click or Escape. */
+/**
+ * A trigger button with a popover panel; closes on outside click or Escape. While open the wrapper carries
+ * `data-open`, so a parent that only shows its buttons on hover can keep them (and this panel) visible with
+ * `has-[[data-open]]:` — otherwise the panel vanishes as soon as the pointer leaves the parent on its way in.
+ */
 export function Dropdown(props: {
   trigger: (open: boolean) => ReactNode;
   children: (close: () => void) => ReactNode;
@@ -58,7 +62,7 @@ export function Dropdown(props: {
   }, [open]);
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative" data-open={open || undefined}>
       <button type="button" className={className} title={title} disabled={disabled} onClick={toggle}>
         {trigger(open)}
       </button>
