@@ -1,6 +1,6 @@
 {
   "name": "ccwebui",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Local web UI for Claude Code, built on the Claude Agent SDK",
   "type": "module",
