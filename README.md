@@ -282,8 +282,16 @@ Claude 派出子智能体（Agent 工具）或把命令放到后台运行时，�
 - 已停止或失败的子智能体有「重派」按钮：把它原来的任务内容放回输入框，确认后发送，让 Claude 重新派一个
 - 输入框的「中断」只停当前这一轮回复，后台的子智能体会继续跑；要停它们请用面板里的「停止」
 - 面板保留最近 30 个已结束的任务，点标题栏可以折叠
+  <img width="1156" height="712" alt="image" src="https://github.com/user-attachments/assets/29b4c172-e136-44bd-982e-770c75becc26" />
+<img width="1104" height="1418" alt="image" src="https://github.com/user-attachments/assets/b7b440c5-be81-4bdd-b5a8-1ecb544a1923" />
 
 Claude Code 没有提供从外部暂停或唤醒某个子智能体的接口，所以这里只有「停止」和「重派」。
+
+### 子智能体与后台任务
+
+一轮对话后涉及修改的文件、生成的文件会在ui中明确显示，并提供打开和定位按钮。
+<img width="1506" height="588" alt="image" src="https://github.com/user-attachments/assets/4cf97f50-ed95-476a-8801-9f32fc8d397f" />
+
 
 ### 多会话
 
